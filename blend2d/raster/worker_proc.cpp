@@ -27,11 +27,12 @@ static const uint32_t fp_scale = 256;
 // RasterEngine::WorkerProc - ProcessJobs
 // ======================================
 
+template<bool kNativeBarrier>
 static BL_NOINLINE void process_jobs(WorkData* work_data, RenderBatch* batch) noexcept {
   size_t job_count = batch->job_count();
 
   if (!job_count) {
-    work_data->synchronization->no_jobs_to_wait_for();
+    if constexpr (kNativeBarrier) work_data->synchronization->no_jobs_to_wait_for();
     return;
   }
 
@@ -61,7 +62,7 @@ static BL_NOINLINE void process_jobs(WorkData* work_data, RenderBatch* batch) no
   }
 
   work_data->avoid_cache_line_sharing();
-  work_data->synchronization->wait_for_jobs_to_finish();
+  if constexpr (kNativeBarrier) work_data->synchronization->wait_for_jobs_to_finish();
 }
 
 // RasterEngine::WorkerProc - ProcessBand
@@ -320,7 +321,7 @@ static void finished(WorkData* work_data, RenderBatch* batch) noexcept {
 // ==========================================
 
 // Can be also called by the rendering context from user thread.
-void process_work_data(WorkData* work_data, RenderBatch* batch) noexcept {
+static inline void start_lane(WorkData* work_data) noexcept {
   // NOTE: The zone must be cleared when the worker thread starts processing jobs and commands. The reason is that
   // once we finish job processing other threads can still use data produced by such job, so even when we are done
   // we cannot really clear the allocator, we must wait until all threads are done with the current batch, and that
@@ -333,12 +334,27 @@ void process_work_data(WorkData* work_data, RenderBatch* batch) noexcept {
   // that is only intended to be used by the worker - for a memory region that the worker can write to frequently
   // (like active edges during rasterization).
   work_data->avoid_cache_line_sharing();
+}
+
+void host_prepare(WorkData* work_data, RenderBatch* batch) noexcept {
+  start_lane(work_data);
+  process_jobs<false>(work_data, batch);
+}
+
+void host_paint(WorkData* work_data, RenderBatch* batch, bool prepared) noexcept {
+  if (!prepared) start_lane(work_data);
+  process_commands(work_data, batch);
+  finished(work_data, batch);
+}
+
+void process_work_data(WorkData* work_data, RenderBatch* batch) noexcept {
+  start_lane(work_data);
 
   // Pass 1 - Process jobs.
   //
   // Once the thread acquires a job to process no other thread can have that job. Jobs can be processed in any order,
   // however, we just use atomics to increment the job counter and each thread acquires the next in the queue.
-  process_jobs(work_data, batch);
+  process_jobs<true>(work_data, batch);
 
   // Pass 2 - Process commands.
   //

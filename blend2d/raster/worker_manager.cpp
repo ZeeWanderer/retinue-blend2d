@@ -15,7 +15,7 @@ namespace bl::RasterEngine {
 // RasterEngine::WorkerManager - Init
 // ==================================
 
-BLResult WorkerManager::init(RasterContextImpl* ctx_impl, const BLContextCreateInfo* create_info) noexcept {
+BLResult WorkerManager::init(RasterContextImpl* ctx_impl, const BLContextCreateInfo* create_info, const BLRetinueExecutor* host) noexcept {
   uint32_t init_flags = create_info->flags;
   uint32_t thread_count = create_info->thread_count;
   uint32_t command_queue_limit = axl::align_up(create_info->command_queue_limit, kRenderQueueCapacity);
@@ -49,7 +49,30 @@ BLResult WorkerManager::init(RasterContextImpl* ctx_impl, const BLContextCreateI
   BL_PROPAGATE(_allocator.ensure(batch_context_size));
 
   // Allocate space for worker threads data.
-  if (worker_count) {
+  if (host) {
+    _host = *host;
+    if (worker_count) {
+      _work_data_storage = zone.alloc_t<WorkData*>(worker_count * sizeof(WorkData*));
+      if (!_work_data_storage) return bl_make_error(BL_ERROR_OUT_OF_MEMORY);
+      for (uint32_t i = 0; i < worker_count; ++i) {
+        auto* data = zone.alloc_t<WorkData>(axl::align_up(sizeof(WorkData), BL_CACHE_LINE_SIZE), BL_CACHE_LINE_SIZE);
+        BLResult result = BL_ERROR_OUT_OF_MEMORY;
+        if (data) {
+          bl_call_ctor(*data, ctx_impl, &_synchronization, i + 1);
+          result = data->init_band_data(ctx_impl->band_height(), ctx_impl->band_count(), ctx_impl->command_quantization_shift_aa());
+          if (result) bl_call_dtor(*data);
+        }
+        if (result) {
+          while (i) bl_call_dtor(*_work_data_storage[--i]);
+          zone.restore_state(zone_state);
+          return result;
+        }
+        _work_data_storage[i] = data;
+      }
+    }
+    _thread_count = worker_count;
+  }
+  else if (worker_count) {
     Thread** worker_threads = zone.alloc_t<Thread*>(axl::align_up(worker_count * sizeof(void*), 8));
     WorkData** work_data_storage = zone.alloc_t<WorkData*>(axl::align_up(worker_count * sizeof(void*), 8));
 
@@ -147,13 +170,16 @@ void WorkerManager::reset() noexcept {
 
   _is_active = false;
 
-  if (_thread_pool) {
+  if (_thread_pool || _host.run) {
     for (uint32_t i = 0; i < _thread_count; i++) {
       bl_call_dtor(*_work_data_storage[i]);
     }
 
-    _thread_pool->release_threads(_worker_threads, _thread_count);
-    _thread_pool->release();
+    if (_thread_pool) {
+      _thread_pool->release_threads(_worker_threads, _thread_count);
+      _thread_pool->release();
+    }
+    _host = {};
 
     _thread_pool = nullptr;
     _worker_threads = nullptr;
