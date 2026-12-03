@@ -1034,12 +1034,60 @@ static BL_INLINE void release_batch_fetch_data(RasterContextImpl* ctx_impl, Rend
   }
 }
 
+static void dispatch_host(RasterContextImpl* ctx_impl, WorkerManager& mgr, RenderBatch* batch, uint32_t thread_count) noexcept {
+  struct Phase {
+    RasterContextImpl* ctx;
+    RenderBatch* batch;
+    bool prepare;
+    static void BL_CDECL lane(void* opaque, uint32_t i) noexcept {
+      auto& p = *static_cast<Phase*>(opaque);
+      auto* data = i ? p.ctx->worker_mgr()._work_data_storage[i - 1] : &p.ctx->sync_work_data;
+      if (p.prepare) WorkerProc::host_prepare(data, p.batch);
+      else WorkerProc::host_paint(data, p.batch, p.batch->job_count() != 0);
+    }
+  } phase{ctx_impl, batch, batch->job_count() != 0};
+  SyncWorkState saved;
+  saved.save(ctx_impl->sync_work_data);
+  if (phase.prepare) {
+    mgr._host.run(mgr._host.user, thread_count + 1, Phase::lane, &phase);
+    phase.prepare = false;
+  }
+  mgr._host.run(mgr._host.user, thread_count + 1, Phase::lane, &phase);
+  saved.restore(ctx_impl->sync_work_data);
+  ctx_impl->sync_work_data._accumulated_error_flags |= Atomic::fetch_relaxed(batch->_accumulated_error_flags);
+}
+
+static void dispatch_native(RasterContextImpl* ctx_impl, WorkerManager& mgr, RenderBatch* batch, uint32_t thread_count) noexcept {
+  WorkerSynchronization* synchronization = &mgr._synchronization;
+  synchronization->before_start(thread_count, batch->job_count() > 0);
+
+  for (uint32_t i = 0; i < thread_count; i++) {
+    mgr._worker_threads[i]->run(WorkerProc::worker_thread_entry, mgr._work_data_storage[i]);
+  }
+
+  // User thread acts as a worker too.
+  {
+    synchronization->thread_started();
+
+    WorkData* work_data = &ctx_impl->sync_work_data;
+    SyncWorkState work_state;
+
+    work_state.save(*work_data);
+    WorkerProc::process_work_data(work_data, batch);
+    work_state.restore(*work_data);
+  }
+
+  if (thread_count) {
+    synchronization->wait_for_threads_to_finish();
+    ctx_impl->sync_work_data._accumulated_error_flags |= Atomic::fetch_relaxed(batch->_accumulated_error_flags);
+  }
+}
+
 static BL_NOINLINE BLResult flush_render_batch(RasterContextImpl* ctx_impl) noexcept {
   WorkerManager& mgr = ctx_impl->worker_mgr();
   if (mgr.has_pending_commands()) {
     mgr.finalize_batch();
 
-    WorkerSynchronization* synchronization = &mgr._synchronization;
     RenderBatch* batch = mgr.current_batch();
     uint32_t thread_count = mgr.thread_count();
 
@@ -1049,30 +1097,10 @@ static BL_NOINLINE BLResult flush_render_batch(RasterContextImpl* ctx_impl) noex
       work_data->init_context_data(ctx_impl->dst_data, ctx_impl->sync_work_data.ctx_data.pixel_origin);
     }
 
-    // Just to make sure that all the changes are visible to the threads.
-    synchronization->before_start(thread_count, batch->job_count() > 0);
-
-    for (uint32_t i = 0; i < thread_count; i++) {
-      mgr._worker_threads[i]->run(WorkerProc::worker_thread_entry, mgr._work_data_storage[i]);
-    }
-
-    // User thread acts as a worker too.
-    {
-      synchronization->thread_started();
-
-      WorkData* work_data = &ctx_impl->sync_work_data;
-      SyncWorkState work_state;
-
-      work_state.save(*work_data);
-      WorkerProc::process_work_data(work_data, batch);
-      work_state.restore(*work_data);
-    }
-
-    if (thread_count) {
-      synchronization->wait_for_threads_to_finish();
-      ctx_impl->sync_work_data._accumulated_error_flags |= Atomic::fetch_relaxed(batch->_accumulated_error_flags);
-    }
-
+    if (mgr._host.run)
+      dispatch_host(ctx_impl, mgr, batch, thread_count);
+    else
+      dispatch_native(ctx_impl, mgr, batch, thread_count);
     release_batch_fetch_data(ctx_impl, batch->_command_list.first());
 
     mgr._allocator.clear();
@@ -4275,7 +4303,7 @@ static BL_INLINE size_t calculate_zeroed_memory_size(uint32_t width, uint32_t he
   return axl::align_up(minimum_size + sizeof(BLBitWord) * 16, BL_CACHE_LINE_SIZE);
 }
 
-static BLResult attach(BLContextCore* self, RasterContextImpl* ctx_impl, BLImageCore* image, const BLContextCreateInfo* options) noexcept {
+static BLResult attach(BLContextCore* self, RasterContextImpl* ctx_impl, BLImageCore* image, const BLContextCreateInfo* options, const BLRetinueExecutor* host) noexcept {
   BL_ASSERT(image != nullptr);
   BL_ASSERT(options != nullptr);
 
@@ -4310,7 +4338,7 @@ static BLResult attach(BLContextCore* self, RasterContextImpl* ctx_impl, BLImage
     // Step 2: Initialize the thread manager if multi-threaded rendering is enabled.
     if (options->thread_count) {
       ctx_impl->ensure_worker_mgr();
-      result = ctx_impl->worker_mgr->init(ctx_impl, options);
+      result = ctx_impl->worker_mgr->init(ctx_impl, options, host);
 
       if (result != BL_SUCCESS) {
         break;
@@ -4708,7 +4736,7 @@ static void init_virt(BLContextVirt* virt) noexcept {
 // RasterEngine - ContextImpl - Runtime Registration
 // =================================================
 
-BLResult bl_raster_context_init_impl(BLContextCore* self, BLImageCore* image, const BLContextCreateInfo* options) noexcept {
+BLResult bl_raster_context_init_impl(BLContextCore* self, BLImageCore* image, const BLContextCreateInfo* options, const BLRetinueExecutor* host) noexcept {
   using namespace bl;
   using RasterContextImpl = RasterEngine::RasterContextImpl;
 
@@ -4724,13 +4752,24 @@ BLResult bl_raster_context_init_impl(BLContextCore* self, BLImageCore* image, co
   self->_d.dyn.extra_ptr = &ctx_impl->internal_state;
 
   bl_call_ctor(*ctx_impl, axl::offset_ptr<void>(ctx_impl, sizeof(RasterContextImpl)), static_data_size);
-  BLResult result = RasterEngine::attach(self, ctx_impl, image, options);
+  BLResult result = RasterEngine::attach(self, ctx_impl, image, options, host);
 
   if (result != BL_SUCCESS) {
     RasterEngine::free_context(ctx_impl);
   }
 
   return result;
+}
+
+BL_API_IMPL BLResult bl_retinue_context_begin(BLContextCore* self, BLImageCore* image,
+    const BLContextCreateInfo* options, const BLRetinueExecutor* host) noexcept {
+  using namespace bl;
+  if (!self || !image || image->dcast().is_empty() || !options || !options->thread_count ||
+      !host || !host->run || (options->flags & (BL_CONTEXT_CREATE_FLAG_FALLBACK_TO_SYNC | BL_CONTEXT_CREATE_FLAG_ISOLATED_THREAD_POOL)))
+    return bl_make_error(BL_ERROR_INVALID_VALUE);
+  BLContextCore next;
+  BL_PROPAGATE(bl_raster_context_init_impl(&next, image, options, host));
+  return ObjectLayer::replace_object(self, &next);
 }
 
 void bl_raster_context_on_init([[maybe_unused]] BLRuntimeContext* rt) noexcept {

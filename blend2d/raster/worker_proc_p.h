@@ -16,6 +16,8 @@ namespace bl::RasterEngine {
 namespace WorkerProc {
 
 BL_HIDDEN void process_work_data(WorkData* work_data, RenderBatch* batch) noexcept;
+BL_HIDDEN void host_prepare(WorkData* work_data, RenderBatch* batch) noexcept;
+BL_HIDDEN void host_paint(WorkData* work_data, RenderBatch* batch, bool prepared) noexcept;
 BL_HIDDEN void BL_CDECL worker_thread_entry(Thread* thread, void* data) noexcept;
 
 } // {WorkerProc}
