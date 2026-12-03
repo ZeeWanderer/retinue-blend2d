@@ -1,0 +1,26 @@
+# Retinue worker experiment
+
+This branch follows [Blend2D dev](https://github.com/blend2d/blend2d/tree/dev).
+The normal context API still uses Blend2D's own workers. The opt-in
+[extension](blend2d/retinue_executor.h) lets a host dispatch geometry jobs
+and raster bands on its own pool. This does not establish a frame-time gain.
+
+The executor must run every logical lane exactly once and join before
+returning. Lane zero runs on the caller. Lanes may run serially and need not
+keep the same OS thread across phases. The host must outlive all contexts
+that borrow it; callbacks must not throw or reenter that context. The join
+must publish writes to the next phase, including edges stored in lane scratch.
+
+With an AsmJit source checkout:
+
+```sh
+cmake -S . -B build/host -DBLEND2D_STATIC=ON -DBLEND2D_RETINUE_TEST=ON \
+  -DASMJIT_DIR=/absolute/path/to/asmjit -DCMAKE_BUILD_TYPE=Release
+cmake --build build/host --target bl_retinue_worker_contract
+ctest --test-dir build/host -R retinue_worker_contract --output-on-failure
+```
+
+The test varies logical lanes and host participants independently, checks
+empty batches, and compares pixels after repeated flushes and context end.
+Keep published Retinue pins reachable: replay patches on a fresh upstream
+base and test on a new branch; do not force-update old pins out of reach.

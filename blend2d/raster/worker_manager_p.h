@@ -20,6 +20,7 @@
 #include <blend2d/raster/state_data_p.h>
 #include <blend2d/raster/work_data_p.h>
 #include <blend2d/raster/worker_synchronization_p.h>
+#include <blend2d/retinue_executor.h>
 #include <blend2d/threading/atomic_p.h>
 #include <blend2d/threading/condition_variable_p.h>
 #include <blend2d/threading/mutex_p.h>
@@ -184,6 +185,7 @@ public:
 
   //! Thread-pool that owns worker threads.
   ThreadPool* _thread_pool;
+  BLRetinueExecutor _host{};
   //! Worker threads acquired from `_thread_pool`.
   Thread** _worker_threads;
   //! Work data for each worker thread.
@@ -242,7 +244,7 @@ public:
   //! \{
 
   //! Initializes the worker manager with the specified number of threads.
-  BLResult init(RasterContextImpl* ctx_impl, const BLContextCreateInfo* create_info) noexcept;
+  BLResult init(RasterContextImpl* ctx_impl, const BLContextCreateInfo* create_info, const BLRetinueExecutor* host) noexcept;
 
   BLResult init_work_memory(size_t zeroed_memory_size) noexcept;
 

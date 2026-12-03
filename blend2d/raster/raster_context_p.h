@@ -286,7 +286,7 @@ public:
 
 } // {bl::RasterEngine}
 
-BL_HIDDEN BLResult bl_raster_context_init_impl(BLContextCore* self, BLImageCore* image, const BLContextCreateInfo* options) noexcept;
+BL_HIDDEN BLResult bl_raster_context_init_impl(BLContextCore* self, BLImageCore* image, const BLContextCreateInfo* options, const BLRetinueExecutor* host = nullptr) noexcept;
 BL_HIDDEN void bl_raster_context_on_init(BLRuntimeContext* rt) noexcept;
 
 #endif // BLEND2D_RASTER_RASTER_CONTEXT_P_H_INCLUDED
