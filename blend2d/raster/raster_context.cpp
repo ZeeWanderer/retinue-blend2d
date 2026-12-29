@@ -1069,24 +1069,25 @@ static BL_INLINE void release_batch_fetch_data(RasterContextImpl* ctx_impl, Rend
 }
 
 static void dispatch_host(RasterContextImpl* ctx_impl, WorkerManager& mgr, RenderBatch* batch, uint32_t thread_count) noexcept {
-  struct Phase {
+  struct HostBatch {
     RasterContextImpl* ctx;
     RenderBatch* batch;
-    bool prepare;
-    static void BL_CDECL lane(void* opaque, uint32_t i) noexcept {
-      auto& p = *static_cast<Phase*>(opaque);
-      auto* data = i ? p.ctx->worker_mgr()._work_data_storage[i - 1] : &p.ctx->sync_work_data;
-      if (p.prepare) WorkerProc::host_prepare(data, p.batch);
-      else WorkerProc::host_paint(data, p.batch, p.batch->job_count() != 0);
+    WorkData* lane(uint32_t i) const noexcept {
+      return i ? ctx->worker_mgr()._work_data_storage[i - 1] : &ctx->sync_work_data;
     }
-  } phase{ctx_impl, batch, batch->job_count() != 0};
+    static void BL_CDECL prepare(void* opaque, uint32_t i) noexcept {
+      auto& p = *static_cast<HostBatch*>(opaque);
+      WorkerProc::host_prepare(p.lane(i), p.batch);
+    }
+    static void BL_CDECL paint(void* opaque, uint32_t i) noexcept {
+      auto& p = *static_cast<HostBatch*>(opaque);
+      WorkerProc::host_paint(p.lane(i), p.batch, p.batch->job_count() != 0);
+    }
+  } host_batch{ctx_impl, batch};
   SyncWorkState saved;
   saved.save(ctx_impl->sync_work_data);
-  if (phase.prepare) {
-    mgr._host.run(mgr._host.user, thread_count + 1, Phase::lane, &phase);
-    phase.prepare = false;
-  }
-  mgr._host.run(mgr._host.user, thread_count + 1, Phase::lane, &phase);
+  mgr._host.run(mgr._host.user, thread_count + 1,
+    batch->job_count() ? HostBatch::prepare : nullptr, HostBatch::paint, &host_batch);
   saved.restore(ctx_impl->sync_work_data);
   ctx_impl->sync_work_data._accumulated_error_flags |= Atomic::fetch_relaxed(batch->_accumulated_error_flags);
 }

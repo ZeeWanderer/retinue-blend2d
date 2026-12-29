@@ -11,9 +11,12 @@ extern "C" {
 typedef void (BL_CDECL *BLRetinueLane)(void* batch, uint32_t lane);
 typedef struct BLRetinueExecutor {
   void* user;
-  // Run every lane exactly once, lane 0 on the caller. Join before returning.
-  // Lanes may run serially. Neither callback may throw or reenter the context.
-  void (BL_CDECL *run)(void* user, uint32_t lanes, BLRetinueLane body, void* batch);
+  // Each batch, including implicit flushes: run prepare (if non-null), join,
+  // then paint and join. Run each phase once per lane, lane 0 on the caller.
+  // The host may populate fixed blit sources and mask pixels during preparation;
+  // their storage must be stable from submission and immutable throughout paint.
+  // Lanes may run serially. Callbacks must not throw or reenter the context.
+  void (BL_CDECL *run)(void* user, uint32_t lanes, BLRetinueLane prepare, BLRetinueLane paint, void* batch);
 } BLRetinueExecutor;
 
 // Copies the callbacks; user must outlive the context. thread_count includes the caller.
