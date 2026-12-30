@@ -1,6 +1,6 @@
-# Retinue worker experiment
+# Retinue host executor
 
-This branch follows [Blend2D dev](https://github.com/blend2d/blend2d/tree/dev).
+This branch follows [Blend2D master](https://github.com/blend2d/blend2d/tree/master).
 The normal context API still uses Blend2D's own workers. The opt-in
 [extension](blend2d/retinue_executor.h) lets a host dispatch geometry jobs
 and raster bands on its own pool. This does not establish a frame-time gain.
@@ -15,6 +15,13 @@ keep the same OS thread across phases. The host must outlive all contexts
 that borrow it; callbacks must not throw or reenter that context. The join
 must publish writes to the next phase, including edges stored in lane scratch.
 
+For dense batches with more than two bands per lane, hosted paint lanes
+start at their lane index and claim subsequent bands from a shared cursor.
+Each lane reserves the next band before it consumes the current one. This
+keeps its edge state moving forward even when the lanes run serially.
+Short or sparse batches and native workers keep a fixed stride. The host
+does not schedule individual bands.
+
 With an AsmJit source checkout:
 
 ```sh
@@ -25,7 +32,8 @@ ctest --test-dir build/host -R retinue_worker_contract --output-on-failure
 ```
 
 The test varies logical lanes and host participants independently, checks
-empty batches and deferred source reads, and compares pixels after repeated
-flushes and context end.
-Keep published Retinue pins reachable: replay patches on a fresh upstream
-base and test on a new branch; do not force-update old pins out of reach.
+empty batches and deferred source reads, and compares pixels across sparse
+and dense flushes, clipped paths crossing many bands and context end.
+Keep the executor patches linear on top of upstream master. When updating
+the base, compare the patch series with `git range-diff` and run the worker
+contract. Publish the tested fork revision before updating Retinue's pin.

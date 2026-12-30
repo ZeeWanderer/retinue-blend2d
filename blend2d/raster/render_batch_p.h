@@ -36,6 +36,9 @@ public:
     //! would only OR their errors (if happened) at the end we can share the
     //! cache line with `_job_index`.
     uint32_t _accumulated_error_flags;
+
+    //! Hosted paint only. Zeroed with the batch, independent of geometry job claims.
+    uint32_t _extra_band_index;
   };
 
   //! Contains all jobs of this batch.
@@ -68,6 +71,19 @@ public:
 
   BL_INLINE_NODEBUG uint32_t band_count() const noexcept { return _band_count; }
   BL_INLINE_NODEBUG uint32_t state_slot_count() const noexcept { return _state_slot_count; }
+
+  BL_INLINE_NODEBUG bool share_host_bands() const noexcept {
+    // Each lane owns its first band and reserves the next before painting.
+    // Sparse repair batches rarely amortize a shared claim per band.
+    constexpr uint32_t kMinCommandsPerBand = 4;
+    return _worker_count > 1 && _band_count > 2 * _worker_count &&
+           _command_count >= kMinCommandsPerBand * _band_count;
+  }
+
+  BL_INLINE_NODEBUG uint32_t claim_host_band() noexcept {
+    // The phase joins publish pixels and geometry. This only assigns ownership.
+    return _worker_count + Atomic::fetch_add_relaxed(_extra_band_index);
+  }
 
   BL_INLINE void accumulate_error_flags(uint32_t error_flags) noexcept {
     Atomic::fetch_or_relaxed(_accumulated_error_flags, error_flags);

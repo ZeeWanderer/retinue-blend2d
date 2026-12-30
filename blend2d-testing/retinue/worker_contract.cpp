@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 
 static void require(bool ok, const char* what) {
@@ -66,14 +67,15 @@ public:
   }
 };
 
-static constexpr int width = 319, height = 257;
+// Nineteen bands, including a partial final band, even with four lanes.
+static constexpr int width = 319, height = 1153;
 struct Target {
-  uint32_t pixels[width * height];
+  std::unique_ptr<uint32_t[]> pixels = std::make_unique<uint32_t[]>(width * height);
   BLImage image;
   BLContext ctx;
   Target(unsigned lanes, Host* host) {
-    for (auto& pixel : pixels) pixel = 0xFF182014;
-    require(!image.create_from_data_mut(width, height, BL_FORMAT_PRGB32, pixels, width * 4), "image");
+    for (int i = 0; i < width * height; ++i) pixels[i] = 0xFF182014;
+    require(!image.create_from_data_mut(width, height, BL_FORMAT_PRGB32, pixels.get(), width * 4), "image");
     BLContextCreateInfo opt{};
     opt.thread_count = lanes;
     BLRetinueExecutor executor{host, Host::run};
@@ -82,9 +84,19 @@ struct Target {
   }
   void draw(int step, const BLPath& path) {
     require(!ctx.fill_rect(BLRectI{step, step, 20, 37}, BLRgba32(0x911294dd)), "box");
-    if (step != 0) {
+    // Alternate sparse and dense flushes. Hit every band with overlapping
+    // translucent commands so a missing, duplicated or stale claim is visible.
+    if (step == 1 || step == 2 || step == 4) {
+      for (int i = 0; i != 149; ++i) {
+        int y = (i * 43 + step) % height;
+        require(!ctx.fill_rect(BLRectI{(i * 11) % 180, y, 128, 99}, BLRgba32(0x712300b0u + i)), "band");
+      }
+      require(!ctx.fill_rect(BLRectI{0, 0, 4, height}, BLRgba32(0x51461570)), "full column");
+    }
+    if (step != 0 && step != 2) {
       require(!ctx.save(), "save");
-      require(!ctx.clip_to_rect(BLRectI{2, 7, 305, 232}), "clip");
+      require(!ctx.clip_to_rect(BLRectI{2, 7, 305, height - 14}), "clip");
+      require(!ctx.scale(1., 4.75), "scale");
       for (int i = 0; i < 9; ++i) {
         require(!ctx.fill_path(BLPoint{double(i), double(step)}, path, BLRgba32(0x795f8717u + i)), "fill");
         require(!ctx.stroke_path(BLPoint{double(i), double(step + 2)}, path, BLRgba32(0x53a1529c)), "stroke");
@@ -126,8 +138,9 @@ int main() {
           require(!direct.ctx.end() && !hosted.ctx.end(), "end with pending work");
         }
         require(host.batches == batches + 1 && !host.pending_pixel, "wrong batch boundary");
-        require(host.phases - before == (step ? 2u : 1u), "wrong native phase count");
-        require(!std::memcmp(hosted.pixels, direct.pixels, sizeof(direct.pixels)), "pixels differ from upstream worker path");
+        require(host.phases - before == (step == 0 || step == 2 ? 1u : 2u), "wrong native phase count");
+        require(!std::memcmp(hosted.pixels.get(), direct.pixels.get(), width * height * sizeof(uint32_t)),
+                "pixels differ from upstream worker path");
         require(hosted.pixels[10 * width + 10] != 0xFF182014, "empty control");
       }
     }

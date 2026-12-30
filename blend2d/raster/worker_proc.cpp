@@ -259,6 +259,7 @@ static void process_band(CommandProcAsync::ProcData& proc_data, uint32_t current
 // RasterEngine::WorkerProc - ProcessCommands
 // ==========================================
 
+template<bool kHosted>
 static void process_commands(WorkData* work_data, RenderBatch* batch) noexcept {
   ArenaAllocator::StatePtr zone_state = work_data->work_zone.save_state();
   CommandProcAsync::ProcData proc_data(work_data, batch);
@@ -272,25 +273,15 @@ static void process_commands(WorkData* work_data, RenderBatch* batch) noexcept {
   uint32_t worker_count = batch->worker_count();
   uint32_t band_count = batch->band_count();
 
-  // We can process several consecutive bands at once when there is enough of bands for all the threads.
-  //
-  // TODO: [Rendering Context] At the moment this feature is not used as it regressed `bl_bench_context` using 4+ threads.
-  uint32_t consecutive_band_count = 1;
-
-  uint32_t band_id = work_data->worker_id() * consecutive_band_count;
-  uint32_t consecutive_index = 0;
-
-  uint32_t current_band_id = band_id + consecutive_index;
+  bool share_bands = kHosted && batch->share_host_bands();
+  uint32_t current_band_id = work_data->worker_id();
   uint32_t prev_band_id = current_band_id;
 
   while (current_band_id < band_count) {
-    // Calculate the next band so we can pass it to `process_band()`.
-    if (++consecutive_index == consecutive_band_count) {
-      consecutive_index = 0;
-      band_id += worker_count * consecutive_band_count;
-    }
-
-    uint32_t next_band_id = band_id + consecutive_index;
+    // Edge and pending-command state belongs to this lane. Reserve its actual
+    // successor before process_band() advances that state past skipped rows.
+    uint32_t next_band_id = share_bands ? batch->claim_host_band() : current_band_id + worker_count;
+    BL_ASSERT(next_band_id > current_band_id);
     process_band(proc_data, current_band_id, prev_band_id, next_band_id);
 
     prev_band_id = current_band_id;
@@ -343,7 +334,7 @@ void host_prepare(WorkData* work_data, RenderBatch* batch) noexcept {
 
 void host_paint(WorkData* work_data, RenderBatch* batch, bool prepared) noexcept {
   if (!prepared) start_lane(work_data);
-  process_commands(work_data, batch);
+  process_commands<true>(work_data, batch);
   finished(work_data, batch);
 }
 
@@ -358,11 +349,8 @@ void process_work_data(WorkData* work_data, RenderBatch* batch) noexcept {
 
   // Pass 2 - Process commands.
   //
-  // Commands are processed after the last job finishes. Command are processed multiple times per each band. Threads
-  // process all commands in a band and then move to the next available band. This ensures that even when there is
-  // something more complicated in one band than in all other bands the distribution of threads should be fair as
-  // other threads won't wait for a particular band to be rendered.
-  process_commands(work_data, batch);
+  // Native workers process interleaved bands at a fixed stride.
+  process_commands<false>(work_data, batch);
 
   // Propagates accumulated error flags into the batch.
   finished(work_data, batch);
